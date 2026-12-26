@@ -353,6 +353,7 @@ typedef enum {
     CUDA_OVERRIDE_ENUM(cuGraphExecDestroy),
     CUDA_OVERRIDE_ENUM(cuGraphExecUpdate_v2),
     CUDA_OVERRIDE_ENUM(cuGraphExecUpdate),
+    CUDA_OVERRIDE_ENUM(cuGraphNodeSetEnabled),
     CUDA_OVERRIDE_ENUM(cuGraphExecKernelNodeSetParams_v2),
     CUDA_OVERRIDE_ENUM(cuGraphExecKernelNodeSetParams),
     CUDA_OVERRIDE_ENUM(cuGraphExecNodeSetParams),

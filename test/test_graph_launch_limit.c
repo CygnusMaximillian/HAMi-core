@@ -174,6 +174,95 @@ static void test_conditional_bodies_from_driver(void) {
 }
 #endif
 
+static CUresult driver_enable(CUgraphExec exec, CUgraphNode node, unsigned int enabled) {
+    (void)exec; (void)node; (void)enabled;
+    return set_params_result;
+}
+
+/** Disabling a node affects one exec only. Re-enabling uses its latest launch size. */
+static void test_kernel_enabled(void) {
+    CUgraph graph = make_graph();
+    add_kernel(graph, 4, 128);
+    CUgraphNode node = (CUgraphNode)serial;
+    add_kernel(graph, 3, 64);
+    CUgraphNode other = (CUgraphNode)serial;
+    CUgraphExec exec = instantiate(graph);
+    CUgraphExec peer = instantiate(graph);
+    REQUIRE(cuGraphNodeSetEnabled(exec, node, 0) == CUDA_SUCCESS);
+    reset_limits();
+    REQUIRE(cuGraphLaunch_ptsz(exec, NULL) == CUDA_SUCCESS);
+    REQUIRE(limited_threads == 3 * 64);
+    reset_limits();
+    REQUIRE(cuGraphLaunch(peer, NULL) == CUDA_SUCCESS);
+    REQUIRE(limited_threads == 4 * 128 + 3 * 64);
+
+    set_params_result = CUDA_ERROR_INVALID_VALUE;
+    REQUIRE(cuGraphNodeSetEnabled(exec, node, 1) == CUDA_ERROR_INVALID_VALUE);
+    set_params_result = CUDA_SUCCESS;
+    CUDA_KERNEL_NODE_PARAMS p = {.gridDimX = 10, .gridDimY = 1, .gridDimZ = 1,
+                                 .blockDimX = 32, .blockDimY = 1, .blockDimZ = 1};
+    REQUIRE(cuGraphExecKernelNodeSetParams_v2(exec, node, &p) == CUDA_SUCCESS);
+    reset_limits();
+    REQUIRE(cuGraphLaunch(exec, NULL) == CUDA_SUCCESS);
+    REQUIRE(limited_threads == 3 * 64);
+    REQUIRE(cuGraphNodeSetEnabled(exec, node, 2) == CUDA_SUCCESS);
+    reset_limits();
+    REQUIRE(cuGraphLaunch(exec, NULL) == CUDA_SUCCESS);
+    REQUIRE(limited_threads == 10 * 32 + 3 * 64);
+
+    /* A replacement graph can list the disabled small kernel first. Pairing by
+     * position would then discount the larger kernel that still runs. */
+    CUgraph reversed = make_graph();
+    add_kernel(reversed, 3, 64);
+    add_kernel(reversed, 16, 128);
+    CUgraphExecUpdateResultInfo info;
+    REQUIRE(cuGraphNodeSetEnabled(exec, other, 0) == CUDA_SUCCESS);
+    REQUIRE(cuGraphExecUpdate_v2(exec, reversed, &info) == CUDA_SUCCESS);
+    reset_limits();
+    REQUIRE(cuGraphLaunch(exec, NULL) == CUDA_SUCCESS);
+    REQUIRE(limited_threads == 3 * 64 + 16 * 128);
+    REQUIRE(cuGraphNodeSetEnabled(exec, node, 0) == CUDA_SUCCESS);
+    reset_limits();
+    REQUIRE(cuGraphLaunch(exec, NULL) == CUDA_SUCCESS);
+    REQUIRE(limited_launches == 0);
+    REQUIRE(cuGraphNodeSetEnabled(exec, other, 1) == CUDA_SUCCESS);
+    REQUIRE(cuGraphLaunch(exec, NULL) == CUDA_SUCCESS);
+    REQUIRE(limited_threads == 3 * 64 + 16 * 128);
+    REQUIRE(cuGraphExecUpdate_v2(exec, graph, &info) == CUDA_SUCCESS);
+    reset_limits();
+    REQUIRE(cuGraphLaunch(exec, NULL) == CUDA_SUCCESS);
+    REQUIRE(limited_threads == 3 * 64);
+    REQUIRE(cuGraphDestroy(reversed) == CUDA_SUCCESS);
+    REQUIRE(cuGraphExecDestroy(peer) == CUDA_SUCCESS);
+    destroy(graph, exec);
+}
+
+/** A zero-cost update must keep the disabled kernel's new size for a later enable. */
+static void test_disabled_exec_update(void) {
+    CUgraph graph = make_graph();
+    add_kernel(graph, 4, 64);
+    CUgraphNode node = (CUgraphNode)serial;
+    CUgraphExec exec = instantiate(graph);
+    REQUIRE(cuGraphNodeSetEnabled(exec, node, 0) == CUDA_SUCCESS);
+    CUgraphExecUpdateResultInfo info;
+    REQUIRE(cuGraphExecUpdate_v2(exec, graph, &info) == CUDA_SUCCESS);
+    reset_limits();
+    REQUIRE(cuGraphLaunch(exec, NULL) == CUDA_SUCCESS);
+    REQUIRE(limited_launches == 0);
+    CUgraph other = make_graph();
+    add_kernel(other, 16, 64);
+    CUgraphExecUpdateResult result;
+    CUgraphNode error;
+    REQUIRE(cuGraphExecUpdate(exec, other, &error, &result) == CUDA_SUCCESS);
+    REQUIRE(cuGraphLaunch(exec, NULL) == CUDA_SUCCESS);
+    REQUIRE(limited_launches == 0);
+    REQUIRE(cuGraphNodeSetEnabled(exec, node, 1) == CUDA_SUCCESS);
+    REQUIRE(cuGraphLaunch(exec, NULL) == CUDA_SUCCESS);
+    REQUIRE(limited_threads == 16 * 64);
+    REQUIRE(cuGraphDestroy(other) == CUDA_SUCCESS);
+    destroy(graph, exec);
+}
+
 /** An executable graph updated in place is charged for its new graph; a failed update keeps the old cost. */
 static void test_exec_update(void) {
     CUgraph first = make_graph();
@@ -387,6 +476,7 @@ int main(void) {
     DRIVER(cuGraphUpload, driver_submit);
     DRIVER(cuGraphDestroy, driver_destroy);
     DRIVER(cuGraphExecDestroy, driver_destroy);
+    DRIVER(cuGraphNodeSetEnabled, driver_enable);
     DRIVER(cuGraphExecUpdate_v2, driver_exec_update);
     DRIVER(cuGraphExecUpdate, driver_exec_update_legacy);
     DRIVER(cuGraphExecKernelNodeSetParams_v2, driver_exec_kernel_params);
@@ -405,6 +495,8 @@ int main(void) {
     test_conditional_bodies();
     test_conditional_bodies_from_driver();
 #endif
+    test_kernel_enabled();
+    test_disabled_exec_update();
     test_exec_update();
     test_exec_kernel_set_params();
     test_exec_child_set_params();

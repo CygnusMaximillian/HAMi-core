@@ -278,12 +278,14 @@ typedef struct {
     CUgraphNode node;
     int64_t threads;
     size_t seq;  /* position among the listed nodes in cuGraphGetNodes order */
+    int disabled;
 } node_cost;
 
 typedef struct {
     node_cost *items;  /* sorted by node */
     size_t len, cap;
     int64_t rest;        /* conditional bodies */
+    int ambiguous;       /* replacement graph with no reliable node pairing */
 } graph_cost;
 
 typedef struct {
@@ -318,8 +320,18 @@ static int64_t kernel_threads(unsigned int gx, unsigned int gy, unsigned int gz,
 
 static int64_t graph_cost_total(const graph_cost *c) {
     int64_t total = c->rest;
-    for (size_t i = 0; i < c->len; i++) total = saturating_add(total, c->items[i].threads);
-    return total;
+    int64_t disabled = 0;
+    int any_enabled = 0;
+    for (size_t i = 0; i < c->len; i++) {
+        if (c->items[i].disabled) {
+            disabled = saturating_add(disabled, c->items[i].threads);
+        } else {
+            any_enabled = 1;
+            total = saturating_add(total, c->items[i].threads);
+        }
+    }
+    /* When pairing is uncertain, only a fully disabled set can be deducted safely. */
+    return c->ambiguous && any_enabled ? saturating_add(total, disabled) : total;
 }
 
 static int node_cost_cmp(const void *a, const void *b) {
@@ -342,6 +354,7 @@ static void graph_cost_add(graph_cost *c, CUgraphNode node, int64_t threads) {
     c->items[c->len].node = node;
     c->items[c->len].threads = threads;
     c->items[c->len].seq = c->len;
+    c->items[c->len].disabled = 0;
     c->len++;
 }
 
@@ -517,9 +530,9 @@ static int64_t graph_kernel_threads(CUgraph graph, int depth, graph_cost *top) {
     return total;
 }
 
-/** Remember the launch cost of an executable graph, taking ownership of cost; zero is not stored. */
+/** Keep even a zero cost when kernels can be re-enabled. */
 static void launch_cost_put(CUgraphExec exec, int64_t threads, graph_cost cost) {
-    if (exec == NULL || threads <= 0) {
+    if (exec == NULL) {
         free(cost.items);
         return;
     }
@@ -595,8 +608,9 @@ static void launch_cost_drop(CUgraphExec exec) {
 /** After cuGraphExecUpdate, key the new costs by the nodes exec was instantiated with.
  * cuGraphExec*NodeSetParams keeps taking those nodes, not the ones of the update graph.
  * Nodes are paired by their position in cuGraphGetNodes, which matches the driver when both
- * graphs add their nodes in the same order. The driver pairs by edges, so if the order
- * differs the total stays right, but a later setter may replace another node's cost. */
+ * graphs add their nodes in the same order. The driver pairs by edges, so a later size
+ * setter can still replace another node's cost if the order differs. Charge all tracked
+ * nodes on a partial disable when a replacement graph makes pairing ambiguous. */
 static void launch_cost_keep_nodes(CUgraphExec exec, graph_cost *cost) {
     pthread_mutex_lock(&launch_cost_mutex);
     size_t i = launch_cost_home(exec);
@@ -604,10 +618,15 @@ static void launch_cost_keep_nodes(CUgraphExec exec, graph_cost *cost) {
          n++, i = (i + 1) & (LAUNCH_COST_SLOTS - 1)) {
         if (launch_costs[i].exec != exec) continue;
         const graph_cost *old = &launch_costs[i].cost;
-        CUgraphNode *keys = old->len == cost->len && cost->len > 0 ? malloc(cost->len * sizeof(*keys)) : NULL;
+        const node_cost **keys = old->len == cost->len && cost->len > 0 ? malloc(cost->len * sizeof(*keys)) : NULL;
         if (keys != NULL) {
-            for (size_t j = 0; j < old->len; j++) keys[old->items[j].seq] = old->items[j].node;
-            for (size_t j = 0; j < cost->len; j++) cost->items[j].node = keys[cost->items[j].seq];
+            for (size_t j = 0; j < old->len; j++) keys[old->items[j].seq] = &old->items[j];
+            for (size_t j = 0; j < cost->len; j++) {
+                const node_cost *orig = keys[cost->items[j].seq];
+                if (cost->len > 1 && cost->items[j].node != orig->node) cost->ambiguous = 1;
+                cost->items[j].node = orig->node;
+                cost->items[j].disabled = orig->disabled;
+            }
             free(keys);
             qsort(cost->items, cost->len, sizeof(*cost->items), node_cost_cmp);
         }
@@ -622,15 +641,15 @@ static void launch_cost_record(CUgraphExec exec, CUgraph graph, int updated) {
     int64_t threads = graph_kernel_threads(graph, 0, &cost);
     if (updated) launch_cost_keep_nodes(exec, &cost);
     if (threads > 0) {
-        launch_cost_put(exec, threads, cost);
+        launch_cost_put(exec, updated ? graph_cost_total(&cost) : threads, cost);
     } else {
         free(cost.items);
         launch_cost_drop(exec);
     }
 }
 
-/** Charge one kernel or child-graph node of exec its new launch size; nodes exec was not built with keep their cost. */
-static void launch_cost_set_node(CUgraphExec exec, CUgraphNode node, int64_t threads) {
+/** Update either the launch size or the enabled state of a tracked node. */
+static void launch_cost_update_node(CUgraphExec exec, CUgraphNode node, int64_t threads, const unsigned int *enabled) {
     pthread_mutex_lock(&launch_cost_mutex);
     size_t i = launch_cost_home(exec);
     for (size_t n = 0; n < LAUNCH_COST_SLOTS && launch_costs[i].exec != NULL;
@@ -640,12 +659,17 @@ static void launch_cost_set_node(CUgraphExec exec, CUgraphNode node, int64_t thr
         node_cost key = {.node = node};
         node_cost *k = c->len ? bsearch(&key, c->items, c->len, sizeof(*c->items), node_cost_cmp) : NULL;
         if (k != NULL) {
-            k->threads = threads;
+            if (enabled != NULL) k->disabled = *enabled == 0;
+            else k->threads = threads;
             launch_costs[i].threads = graph_cost_total(c);
         }
         break;
     }
     pthread_mutex_unlock(&launch_cost_mutex);
+}
+
+static void launch_cost_set_node(CUgraphExec exec, CUgraphNode node, int64_t threads) {
+    launch_cost_update_node(exec, node, threads, NULL);
 }
 
 /** Commit executable-graph tracking on success or discard it after native failure. */
@@ -869,6 +893,15 @@ CUresult cuGraphExecUpdate(CUgraphExec hGraphExec, CUgraph hGraph, CUgraphNode *
     CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuGraphExecUpdate, hGraphExec, hGraph, hErrorNode_out,
                                       updateResult_out);
     if (res == CUDA_SUCCESS) launch_cost_record(hGraphExec, hGraph, 1);
+    return res;
+}
+
+/** Disabled kernel nodes have no launch cost until the application enables them again. */
+CUresult cuGraphNodeSetEnabled(CUgraphExec hGraphExec, CUgraphNode hNode, unsigned int isEnabled) {
+    LOG_DEBUG("cuGraphNodeSetEnabled");
+    if (CUDA_FIND_ENTRY(cuda_library_entry, cuGraphNodeSetEnabled) == NULL) return CUDA_ERROR_NOT_SUPPORTED;
+    CUresult res = CUDA_OVERRIDE_CALL(cuda_library_entry, cuGraphNodeSetEnabled, hGraphExec, hNode, isEnabled);
+    if (res == CUDA_SUCCESS) launch_cost_update_node(hGraphExec, hNode, 0, &isEnabled);
     return res;
 }
 

@@ -325,6 +325,7 @@ cuda_entry_t cuda_library_entry[] = {
     {.name = "cuGraphExecDestroy"},
     {.name = "cuGraphExecUpdate_v2"},
     {.name = "cuGraphExecUpdate"},
+    {.name = "cuGraphNodeSetEnabled"},
     {.name = "cuGraphExecKernelNodeSetParams_v2"},
     {.name = "cuGraphExecKernelNodeSetParams"},
     {.name = "cuGraphExecNodeSetParams"},
@@ -448,6 +449,7 @@ static void *find_symbols_in_table(const struct cuda_procedure *procedure, const
         strcmp(symbol, "cuGraphExecUpdate") != 0 &&
         strcmp(symbol, "cuGraphExecUpdate_v2") != 0 &&
         strcmp(symbol, "cuGraphExecKernelNodeSetParams") != 0 &&
+        strcmp(symbol, "cuGraphNodeSetEnabled") != 0 &&
         strcmp(symbol, "cuGraphExecKernelNodeSetParams_v2") != 0 &&
         strcmp(symbol, "cuGraphExecNodeSetParams") != 0 &&
         strcmp(symbol, "cuGraphExecChildGraphNodeSetParams") != 0 &&
